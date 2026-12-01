@@ -3,7 +3,7 @@
  * Avenora Fintech Platform — Authenticated Customer Transaction Explorer (Phase 04)
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useAuth } from './AuthContext.tsx';
 import { useLocalization } from './LocalizationContext.tsx';
 import { useCustomerWalletScope } from '../hooks/useCustomerWalletScope.ts';
@@ -53,7 +53,7 @@ interface TransactionsViewProps {
 export const TransactionsView: React.FC<TransactionsViewProps> = ({
   initialSearchQuery,
   onInitialSearchConsumed,
-  onActivity,
+  onActivity: _onActivity,
 }) => {
   const { user, token } = useAuth();
   const { t } = useLocalization();
@@ -121,12 +121,15 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
     fetchTransactions();
   }, [token, currencyFilter, typeFilter]);
 
+  const lastTxVisibleFetchRef = useRef(0);
   useEffect(() => {
     if (!token) return;
     const onVisible = () => {
-      if (document.visibilityState === 'visible') {
-        void fetchTransactions();
-      }
+      if (document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastTxVisibleFetchRef.current < 60_000) return;
+      lastTxVisibleFetchRef.current = now;
+      void fetchTransactions();
     };
     document.addEventListener('visibilitychange', onVisible);
     window.addEventListener('focus', onVisible);
@@ -135,16 +138,6 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
       window.removeEventListener('focus', onVisible);
     };
   }, [token, currencyFilter, typeFilter, searchQuery]);
-
-  useEffect(() => {
-    if (!token) return;
-    const hasPending = transactions.some((tx) => tx.status === 'PENDING_REVIEW');
-    if (!hasPending) return;
-    const id = window.setInterval(() => {
-      void fetchTransactions().then(() => onActivity?.());
-    }, 8000);
-    return () => window.clearInterval(id);
-  }, [token, transactions, onActivity]);
 
   useEffect(() => {
     if (!initialSearchQuery?.trim()) return;

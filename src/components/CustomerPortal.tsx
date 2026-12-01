@@ -102,20 +102,24 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ activeTab, onTab
     }
   }, [activeTab, onTabChange]);
 
-  // Keep account status current so suspend/lock notices appear without a full re-login.
+  // Refresh account status when the tab is used again, at most once every 2 minutes.
+  const lastAuthRefreshRef = useRef(0);
   useEffect(() => {
     if (!token) return;
-    void refreshUser();
-    const id = window.setInterval(() => {
-      void refreshUser();
-    }, 20_000);
-    const onFocus = () => {
+    const refreshIfDue = () => {
+      if (document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastAuthRefreshRef.current < 120_000) return;
+      lastAuthRefreshRef.current = now;
       void refreshUser();
     };
-    window.addEventListener('focus', onFocus);
+    refreshIfDue();
+    const onVisible = () => refreshIfDue();
+    window.addEventListener('focus', onVisible);
+    document.addEventListener('visibilitychange', onVisible);
     return () => {
-      window.clearInterval(id);
-      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('focus', onVisible);
+      document.removeEventListener('visibilitychange', onVisible);
     };
   }, [token, refreshUser]);
 

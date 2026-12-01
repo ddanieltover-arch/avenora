@@ -73,8 +73,6 @@ export const HealthStatusCard: React.FC = () => {
 
   useEffect(() => {
     fetchDiagnostics();
-    const interval = setInterval(fetchDiagnostics, 15000);
-    return () => clearInterval(interval);
   }, []);
 
   return (

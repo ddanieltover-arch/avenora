@@ -179,13 +179,16 @@ export function usePortalDashboardData({
     void fetchAll({ soft: false });
   }, [fetchAll, userId]);
 
-  // Refetch when the tab becomes visible again (e.g. after admin posts funds).
+  // Refetch when the tab becomes visible again, at most once a minute.
+  const lastVisibleFetchRef = useRef(0);
   useEffect(() => {
     if (!token) return;
     const onVisible = () => {
-      if (document.visibilityState === 'visible') {
-        void fetchAll({ soft: true });
-      }
+      if (document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastVisibleFetchRef.current < 60_000) return;
+      lastVisibleFetchRef.current = now;
+      void fetchAll({ soft: true });
     };
     document.addEventListener('visibilitychange', onVisible);
     window.addEventListener('focus', onVisible);
@@ -205,7 +208,7 @@ export function usePortalDashboardData({
     if (!token || !hasPendingReview) return;
     const id = window.setInterval(() => {
       void fetchAll({ soft: true });
-    }, 8000);
+    }, 30_000);
     return () => window.clearInterval(id);
   }, [token, hasPendingReview, fetchAll]);
 

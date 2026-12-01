@@ -221,12 +221,15 @@ export const WalletView: React.FC<WalletViewProps> = ({
     fetchWallet();
   }, [token, allowedCurrencies.join(',')]);
 
+  const lastWalletVisibleFetchRef = useRef(0);
   useEffect(() => {
     if (!token) return;
     const onVisible = () => {
-      if (document.visibilityState === 'visible') {
-        void fetchWallet();
-      }
+      if (document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastWalletVisibleFetchRef.current < 60_000) return;
+      lastWalletVisibleFetchRef.current = now;
+      void fetchWallet();
     };
     document.addEventListener('visibilitychange', onVisible);
     window.addEventListener('focus', onVisible);
@@ -235,19 +238,6 @@ export const WalletView: React.FC<WalletViewProps> = ({
       window.removeEventListener('focus', onVisible);
     };
   }, [token, allowedCurrencies.join(',')]);
-
-  useEffect(() => {
-    if (!token) return;
-    const hasHold = accounts.some((a) => {
-      const hold = Number(a.pendingHoldMinor || 0);
-      return Number.isFinite(hold) && hold > 0;
-    });
-    if (!hasHold) return;
-    const id = window.setInterval(() => {
-      void fetchWallet().then(() => onWalletActivity?.());
-    }, 8000);
-    return () => window.clearInterval(id);
-  }, [token, accounts, onWalletActivity]);
 
   useEffect(() => {
     setOpCurrency(primaryFiat);
