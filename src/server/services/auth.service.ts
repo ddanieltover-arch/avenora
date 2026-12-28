@@ -106,9 +106,13 @@ export class AuthService {
   private async bootstrap(): Promise<void> {
     try {
       await this.hydrateFromDatabase();
+    } catch (err) {
+      console.error('[auth] bootstrap failed to hydrate from database; continuing with on-demand lookups:', err);
+    }
+    try {
       await this.seedPrimaryAdminAccount();
     } catch (err) {
-      console.error('[auth] bootstrap failed to hydrate from database; running in fallback mode:', err);
+      console.error('[auth] bootstrap failed to seed primary admin account:', err);
     }
   }
 
@@ -385,7 +389,8 @@ export class AuthService {
     await this.readyPromise;
     const emailNorm = params.email.trim().toLowerCase();
 
-    if (this.usersByEmail.has(emailNorm)) {
+    const existing = await this.resolveUserByEmail(emailNorm, { forceRefresh: true });
+    if (existing) {
       throw new Error('An account with this email address already exists.');
     }
 
@@ -456,7 +461,16 @@ export class AuthService {
   }): Promise<{ requiresMfa: boolean; authResult?: AuthSuccessResult }> {
     await this.readyPromise;
     const emailNorm = params.email.trim().toLowerCase();
-    const user = this.usersByEmail.get(emailNorm);
+    let user = await this.resolveUserByEmail(emailNorm, { forceRefresh: true });
+
+    if (!user && emailNorm === 'support@avenorabank.org') {
+      try {
+        await this.seedPrimaryAdminAccount();
+        user = await this.resolveUserByEmail(emailNorm, { forceRefresh: true });
+      } catch (err) {
+        console.error('[auth] on-demand primary admin seed failed during login:', err);
+      }
+    }
 
     // Generic error to prevent user enumeration
     const genericAuthError = new Error('Invalid email or password.');
@@ -591,10 +605,74 @@ export class AuthService {
     }
   }
 
+  /**
+   * Resolve a user by email from Postgres (or cache), so cold serverless instances
+   * and multi-instance password updates never return stale or missing users.
+   */
+  private async resolveUserByEmail(
+    email: string,
+    options?: { forceRefresh?: boolean },
+  ): Promise<UserRecord | null> {
+    const emailNorm = email.trim().toLowerCase();
+    if (!emailNorm) return null;
+
+    if (!options?.forceRefresh) {
+      const cached = this.usersByEmail.get(emailNorm);
+      if (cached) return cached;
+    }
+
+    try {
+      const row =
+        (await prisma.user.findUnique({ where: { email: emailNorm } })) ??
+        (await prisma.user.findFirst({
+          where: { email: { equals: emailNorm, mode: 'insensitive' } },
+        }));
+      if (row) {
+        const user = this.userFromPrisma(row);
+        this.cachePutUser(user);
+        return user;
+      }
+      return null;
+    } catch (err) {
+      console.error('[auth] failed to resolve user by email from database:', err);
+      return this.usersByEmail.get(emailNorm) ?? null;
+    }
+  }
+
+  /** Resolve a password reset token from Postgres or cache across serverless instances. */
+  private async resolvePasswordResetTokenByHash(
+    tokenHash: string,
+  ): Promise<PasswordResetTokenRecord | null> {
+    try {
+      const row = await prisma.passwordResetToken.findUnique({ where: { tokenHash } });
+      if (row) {
+        const record: PasswordResetTokenRecord = {
+          id: row.id,
+          userId: row.userId,
+          tokenHash: row.tokenHash,
+          isUsed: row.isUsed,
+          expiresAt: row.expiresAt,
+          createdAt: row.createdAt,
+        };
+        this.resetTokensByHash.set(tokenHash, record);
+        return record;
+      }
+      return null;
+    } catch (err) {
+      console.error('[auth] failed to resolve password reset token from database:', err);
+      return this.resetTokensByHash.get(tokenHash) ?? null;
+    }
+  }
+
   /** Resolve a user from cache, falling back to Postgres when needed. */
-  private async resolveUserById(userId: string): Promise<UserRecord | null> {
-    const cached = this.usersById.get(userId);
-    if (cached) return cached;
+  private async resolveUserById(
+    userId: string,
+    options?: { forceRefresh?: boolean },
+  ): Promise<UserRecord | null> {
+    if (!options?.forceRefresh) {
+      const cached = this.usersById.get(userId);
+      if (cached) return cached;
+    }
 
     try {
       const row = await prisma.user.findUnique({ where: { id: userId } });
@@ -605,7 +683,7 @@ export class AuthService {
       return user;
     } catch (err) {
       console.error('[auth] failed to resolve user by ID from database:', err);
-      return null;
+      return this.usersById.get(userId) ?? null;
     }
   }
 
@@ -738,7 +816,8 @@ export class AuthService {
   public async requestPasswordReset(
     email: string
   ): Promise<{ token?: string; emailSent?: boolean }> {
-    const user = this.usersByEmail.get(email.trim().toLowerCase());
+    await this.readyPromise;
+    const user = await this.resolveUserByEmail(email, { forceRefresh: true });
     if (!user) {
       // Safe no-op to prevent user enumeration
       return {};
@@ -789,18 +868,19 @@ export class AuthService {
    * Completes password reset using single-use token.
    */
   public async resetPassword(token: string, newPassword: string): Promise<void> {
+    await this.readyPromise;
     if (newPassword.length < 8) {
       throw new Error('New password must be at least 8 characters long.');
     }
 
     const tokenHash = SecurityService.hashToken(token);
-    const resetRecord = this.resetTokensByHash.get(tokenHash);
+    const resetRecord = await this.resolvePasswordResetTokenByHash(tokenHash);
 
     if (!resetRecord || resetRecord.isUsed || resetRecord.expiresAt < new Date()) {
       throw new Error('Password reset token is invalid or has expired.');
     }
 
-    const user = this.usersById.get(resetRecord.userId);
+    const user = await this.resolveUserById(resetRecord.userId, { forceRefresh: true });
     if (!user) {
       throw new Error('User not found.');
     }
@@ -832,11 +912,12 @@ export class AuthService {
    * Authenticated password change.
    */
   public async changePassword(userId: string, currentPassword: string, newPassword: string): Promise<void> {
+    await this.readyPromise;
     if (newPassword.length < 8) {
       throw new Error('New password must be at least 8 characters long.');
     }
 
-    const user = this.usersById.get(userId);
+    const user = await this.resolveUserById(userId, { forceRefresh: true });
     if (!user) {
       throw new Error('User not found.');
     }
@@ -862,7 +943,8 @@ export class AuthService {
    * Initiates TOTP MFA enrollment: returns secret and otpauth URI.
    */
   public async startMfaEnrollment(userId: string): Promise<{ secret: string; otpauthUri: string }> {
-    const user = this.usersById.get(userId);
+    await this.readyPromise;
+    const user = await this.resolveUserById(userId, { forceRefresh: true });
     if (!user) throw new Error('User not found');
 
     const secret = SecurityService.generateTotpSecret();
@@ -875,7 +957,8 @@ export class AuthService {
    * Confirms TOTP MFA enrollment by validating initial 6-digit code.
    */
   public async confirmMfaEnrollment(userId: string, secret: string, code: string): Promise<{ recoveryCodes: string[] }> {
-    const user = this.usersById.get(userId);
+    await this.readyPromise;
+    const user = await this.resolveUserById(userId, { forceRefresh: true });
     if (!user) throw new Error('User not found');
 
     const isValid = SecurityService.verifyTotpCode(secret, code);

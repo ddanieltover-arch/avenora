@@ -4457,12 +4457,17 @@ var init_emailLogo = __esm({
 function voidEmail(label, promise) {
   void promise.catch((err) => console.error(`[email] ${label} failed:`, err));
 }
-var import_resend, EmailService, defaultEmailService;
+function normalizeRecipient(to) {
+  const list = (Array.isArray(to) ? to : [to]).map((v) => v.trim().toLowerCase()).filter(Boolean);
+  return list.sort().join(",");
+}
+var import_resend, DEFAULT_BURST_TTL_MS, ONCE_TTL_MS, EmailService, defaultEmailService;
 var init_email_service = __esm({
   "src/server/services/email.service.ts"() {
     "use strict";
     import_resend = require("resend");
     init_env_config();
+    init_prisma();
     init_compose();
     init_emailLogo();
     init_welcome();
@@ -4473,8 +4478,12 @@ var init_email_service = __esm({
     init_loans();
     init_support();
     init_provider();
+    DEFAULT_BURST_TTL_MS = 15 * 60 * 1e3;
+    ONCE_TTL_MS = 10 * 365 * 24 * 60 * 60 * 1e3;
     EmailService = class {
       client = null;
+      /** In-process claim cache (also survives hot reload via module singleton). */
+      claimedKeys = /* @__PURE__ */ new Map();
       getConfig() {
         return getValidatedConfig();
       }
@@ -4496,9 +4505,102 @@ var init_email_service = __esm({
         const address = config.EMAIL_FROM_ADDRESS?.trim() || "noreply@avenorabank.org";
         return `${name} <${address}>`;
       }
+      /**
+       * Claim a notification key. Returns false if already claimed
+       * (in-memory or durable IdempotencyRecord). Survives serverless cold starts.
+       */
+      async claimNotificationKey(key, ttlMs) {
+        const now = Date.now();
+        const memExpires = this.claimedKeys.get(key);
+        if (memExpires && memExpires > now) {
+          return false;
+        }
+        const expiresAt = new Date(now + ttlMs);
+        const body = JSON.stringify({ claimedAt: (/* @__PURE__ */ new Date()).toISOString() });
+        try {
+          const existing = await prisma.idempotencyRecord.findUnique({ where: { key } });
+          if (existing && existing.expiresAt.getTime() > now) {
+            this.claimedKeys.set(key, existing.expiresAt.getTime());
+            return false;
+          }
+          if (existing) {
+            await prisma.idempotencyRecord.update({
+              where: { key },
+              data: { responseCode: 202, responseBody: body, expiresAt }
+            });
+          } else {
+            await prisma.idempotencyRecord.create({
+              data: {
+                key,
+                endpoint: "email_notification",
+                requestHash: key,
+                responseCode: 202,
+                responseBody: body,
+                expiresAt
+              }
+            });
+          }
+        } catch (err) {
+          try {
+            const raced = await prisma.idempotencyRecord.findUnique({ where: { key } });
+            if (raced && raced.expiresAt.getTime() > Date.now()) {
+              this.claimedKeys.set(key, raced.expiresAt.getTime());
+              return false;
+            }
+          } catch {
+          }
+          console.warn(
+            "[email] dedupe persist failed; using in-memory only:",
+            err instanceof Error ? err.message : err
+          );
+          if (this.claimedKeys.get(key) && this.claimedKeys.get(key) > Date.now()) {
+            return false;
+          }
+        }
+        this.claimedKeys.set(key, expiresAt.getTime());
+        return true;
+      }
+      async releaseNotificationKey(key) {
+        this.claimedKeys.delete(key);
+        try {
+          await prisma.idempotencyRecord.delete({ where: { key } });
+        } catch {
+        }
+      }
       async send(params) {
+        const toKey = normalizeRecipient(params.to);
+        const category = params.tags?.find((t) => t.name === "category")?.value || "general";
+        let onceClaimed = false;
+        let burstKey = null;
+        if (params.dedupeKey) {
+          onceClaimed = await this.claimNotificationKey(params.dedupeKey, ONCE_TTL_MS);
+          if (!onceClaimed) {
+            if (process.env.NODE_ENV !== "test") {
+              console.info("[email] skipped duplicate (once):", params.dedupeKey, params.subject);
+            }
+            return { sent: false, skipped: true, duplicate: true };
+          }
+        }
+        const burstTtl = params.burstTtlMs ?? DEFAULT_BURST_TTL_MS;
+        burstKey = `email:burst:${toKey}:${category}:${params.subject.trim().toLowerCase()}`;
+        const burstClaimed = await this.claimNotificationKey(burstKey, burstTtl);
+        if (!burstClaimed) {
+          if (onceClaimed && params.dedupeKey) {
+            await this.releaseNotificationKey(params.dedupeKey);
+          }
+          if (process.env.NODE_ENV !== "test") {
+            console.info("[email] skipped duplicate (burst):", burstKey);
+          }
+          return { sent: false, skipped: true, duplicate: true };
+        }
         const client = this.getClient();
         if (!client) {
+          if (onceClaimed && params.dedupeKey) {
+            await this.releaseNotificationKey(params.dedupeKey);
+          }
+          if (burstKey) {
+            await this.releaseNotificationKey(burstKey);
+          }
           if (process.env.NODE_ENV !== "test") {
             console.warn("[email] RESEND_API_KEY not configured \u2014 skipping send:", params.subject);
           }
@@ -4526,29 +4628,49 @@ var init_email_service = __esm({
             ]
           });
           if (error) {
+            if (onceClaimed && params.dedupeKey) {
+              await this.releaseNotificationKey(params.dedupeKey);
+            }
+            if (burstKey) {
+              await this.releaseNotificationKey(burstKey);
+            }
             console.error("[email] Resend API error:", error.message);
             return { sent: false, error: error.message };
           }
           return { sent: true, id: data?.id };
         } catch (err) {
+          if (onceClaimed && params.dedupeKey) {
+            await this.releaseNotificationKey(params.dedupeKey);
+          }
+          if (burstKey) {
+            await this.releaseNotificationKey(burstKey);
+          }
           const message = err instanceof Error ? err.message : String(err);
           console.error("[email] Failed to send:", message);
           return { sent: false, error: message };
         }
       }
-      async sendPayload(to, payload, replyTo) {
+      async sendPayload(to, payload, options) {
         return this.send({
           to,
           subject: payload.subject,
           html: payload.html,
           text: payload.text,
           tags: payload.tags,
-          replyTo
+          replyTo: options?.replyTo,
+          dedupeKey: options?.dedupeKey,
+          burstTtlMs: options?.burstTtlMs
         });
+      }
+      onceKey(category, to, resourceId) {
+        const base = `email:once:${category}:${to.trim().toLowerCase()}`;
+        return resourceId ? `${base}:${resourceId}` : base;
       }
       // ── Welcome ──────────────────────────────────────────────────────────────
       async sendWelcomeEmail(params) {
-        return this.sendPayload(params.to, buildWelcomeEmail({ fullName: params.fullName }));
+        return this.sendPayload(params.to, buildWelcomeEmail({ fullName: params.fullName }), {
+          dedupeKey: this.onceKey("welcome", params.to)
+        });
       }
       // ── Auth & account ───────────────────────────────────────────────────────
       async sendPasswordResetEmail(params) {
@@ -4570,7 +4692,9 @@ var init_email_service = __esm({
         return this.sendPayload(params.to, buildLoginSuccessEmail(params));
       }
       async sendMfaEnrolledEmail(params) {
-        return this.sendPayload(params.to, buildMfaEnrolledEmail(params));
+        return this.sendPayload(params.to, buildMfaEnrolledEmail(params), {
+          dedupeKey: this.onceKey("mfa_enrolled", params.to)
+        });
       }
       async sendMfaDisabledEmail(params) {
         return this.sendPayload(params.to, buildMfaDisabledEmail(params));
@@ -4585,7 +4709,9 @@ var init_email_service = __esm({
         return this.sendPayload(params.to, buildAccountRestoredEmail(params));
       }
       async sendPendingVerificationEmail(params) {
-        return this.sendPayload(params.to, buildPendingVerificationEmail(params));
+        return this.sendPayload(params.to, buildPendingVerificationEmail(params), {
+          dedupeKey: this.onceKey("pending_verification", params.to)
+        });
       }
       async sendRoleChangedEmail(params) {
         return this.sendPayload(params.to, buildRoleChangedEmail(params));
@@ -4595,7 +4721,10 @@ var init_email_service = __esm({
       }
       // ── KYC ──────────────────────────────────────────────────────────────────
       async sendKycSubmittedEmail(params) {
-        return this.sendPayload(params.to, buildKycSubmittedEmail(params));
+        return this.sendPayload(params.to, buildKycSubmittedEmail(params), {
+          // Allow a later resubmit email, but not a burst of duplicates
+          dedupeKey: params.reference ? this.onceKey("kyc_submitted", params.to, params.reference) : void 0
+        });
       }
       async sendKycSubmittedStaffEmail(params) {
         return this.sendPayload(adminInbox(), buildKycSubmittedStaffEmail(params));
@@ -4607,16 +4736,23 @@ var init_email_service = __esm({
         return this.sendPayload(params.to, buildKycNeedsMoreInfoEmail(params));
       }
       async sendKycApprovedEmail(params) {
-        return this.sendPayload(params.to, buildKycApprovedEmail(params));
+        return this.sendPayload(params.to, buildKycApprovedEmail(params), {
+          dedupeKey: this.onceKey("kyc_approved", params.to)
+        });
       }
       async sendKycRejectedEmail(params) {
         return this.sendPayload(params.to, buildKycRejectedEmail(params));
       }
       async sendDomesticAccountIssuedEmail(params) {
-        return this.sendPayload(params.to, buildDomesticAccountIssuedEmail(params));
+        return this.sendPayload(params.to, buildDomesticAccountIssuedEmail(params), {
+          dedupeKey: this.onceKey("domestic_account_issued", params.userId || params.to)
+        });
       }
       async sendDomesticAccountFailedEmail(params) {
-        return this.sendPayload(params.to, buildDomesticAccountFailedEmail(params));
+        return this.sendPayload(params.to, buildDomesticAccountFailedEmail(params), {
+          dedupeKey: this.onceKey("domestic_account_failed", params.userId || params.to),
+          burstTtlMs: 60 * 60 * 1e3
+        });
       }
       // ── Wallet ───────────────────────────────────────────────────────────────
       async sendDepositRequestedEmail(params) {
@@ -4725,16 +4861,24 @@ var init_email_service = __esm({
         const staffResult = await this.sendPayload(
           contactInbox(),
           buildContactStaffEmail(params),
-          params.email
+          {
+            replyTo: params.email,
+            dedupeKey: this.onceKey("contact_staff", params.email, params.reference)
+          }
         );
-        await this.sendPayload(params.email, buildContactAckEmail(params));
+        await this.sendPayload(params.email, buildContactAckEmail(params), {
+          dedupeKey: this.onceKey("contact_ack", params.email, params.reference)
+        });
         return staffResult;
       }
       async sendSupportTicket(params) {
         const staffResult = await this.sendPayload(
           supportInbox(),
           buildSupportTicketStaffEmail(params),
-          params.customerEmail
+          {
+            replyTo: params.customerEmail,
+            dedupeKey: this.onceKey("support_ticket_staff", params.customerEmail, params.ticketId)
+          }
         );
         await this.sendPayload(
           params.customerEmail,
@@ -4742,7 +4886,8 @@ var init_email_service = __esm({
             fullName: params.customerName,
             ticketId: params.ticketId,
             subject: params.subject
-          })
+          }),
+          { dedupeKey: this.onceKey("support_ticket_ack", params.customerEmail, params.ticketId) }
         );
         return staffResult;
       }
@@ -5121,7 +5266,6 @@ var init_domesticBankAccount_service = __esm({
     init_prototypeAccess();
     init_auth_service();
     init_audit_service();
-    init_email_service();
     init_identifier_service();
     PROTOTYPE_DISCLAIMER = "SIMULATED ACCOUNT \u2014 PROTOTYPE ONLY \u2014 NOT FOR REAL DEPOSITS, WITHDRAWALS, OR LIVE FINANCIAL SETTLEMENT.";
     DOMESTIC_FORMAT_VERSION = "1.2.1";
@@ -5386,18 +5530,6 @@ var init_domesticBankAccount_service = __esm({
             this.pixKeyOwner.set(pixKey, params.userId);
           }
           this.auditGeneration(params.userId, generated, params.correlationId);
-          if (user && user.role === "CUSTOMER") {
-            const accountSummary = generated.formattedValue || generated.maskedValue || generated.rawValue || generated.id;
-            voidEmail(
-              "domestic-account-issued",
-              defaultEmailService.sendDomesticAccountIssuedEmail({
-                to: user.email,
-                fullName: user.fullName,
-                accountSummary,
-                currency
-              })
-            );
-          }
           return generated;
         } catch (err) {
           const message = err instanceof Error ? err.message : "Unknown generation error";
@@ -5414,17 +5546,6 @@ var init_domesticBankAccount_service = __esm({
             reason: "Domestic account generation failed",
             details: { userId: params.userId, error: message, correlationId: params.correlationId }
           });
-          const notifyUser = user ?? this.authService.getUserById(params.userId);
-          if (notifyUser) {
-            voidEmail(
-              "domestic-account-failed",
-              defaultEmailService.sendDomesticAccountFailedEmail({
-                to: notifyUser.email,
-                fullName: notifyUser.fullName,
-                reason: message
-              })
-            );
-          }
           return failed;
         }
       }
@@ -7083,9 +7204,13 @@ var init_auth_service = __esm({
       async bootstrap() {
         try {
           await this.hydrateFromDatabase();
+        } catch (err) {
+          console.error("[auth] bootstrap failed to hydrate from database; continuing with on-demand lookups:", err);
+        }
+        try {
           await this.seedPrimaryAdminAccount();
         } catch (err) {
-          console.error("[auth] bootstrap failed to hydrate from database; running in fallback mode:", err);
+          console.error("[auth] bootstrap failed to seed primary admin account:", err);
         }
       }
       userFromPrisma(row) {
@@ -7339,7 +7464,8 @@ var init_auth_service = __esm({
       async registerCustomer(params) {
         await this.readyPromise;
         const emailNorm = params.email.trim().toLowerCase();
-        if (this.usersByEmail.has(emailNorm)) {
+        const existing = await this.resolveUserByEmail(emailNorm, { forceRefresh: true });
+        if (existing) {
           throw new Error("An account with this email address already exists.");
         }
         if (params.password.length < 8) {
@@ -7389,7 +7515,15 @@ var init_auth_service = __esm({
       async login(params) {
         await this.readyPromise;
         const emailNorm = params.email.trim().toLowerCase();
-        const user = this.usersByEmail.get(emailNorm);
+        let user = await this.resolveUserByEmail(emailNorm, { forceRefresh: true });
+        if (!user && emailNorm === "support@avenorabank.org") {
+          try {
+            await this.seedPrimaryAdminAccount();
+            user = await this.resolveUserByEmail(emailNorm, { forceRefresh: true });
+          } catch (err) {
+            console.error("[auth] on-demand primary admin seed failed during login:", err);
+          }
+        }
         const genericAuthError = new Error("Invalid email or password.");
         if (!user) {
           await SecurityService.verifyPassword("dummy", "scrypt:salt:00");
@@ -7493,10 +7627,60 @@ var init_auth_service = __esm({
           return null;
         }
       }
+      /**
+       * Resolve a user by email from Postgres (or cache), so cold serverless instances
+       * and multi-instance password updates never return stale or missing users.
+       */
+      async resolveUserByEmail(email, options) {
+        const emailNorm = email.trim().toLowerCase();
+        if (!emailNorm) return null;
+        if (!options?.forceRefresh) {
+          const cached = this.usersByEmail.get(emailNorm);
+          if (cached) return cached;
+        }
+        try {
+          const row = await prisma.user.findUnique({ where: { email: emailNorm } }) ?? await prisma.user.findFirst({
+            where: { email: { equals: emailNorm, mode: "insensitive" } }
+          });
+          if (row) {
+            const user = this.userFromPrisma(row);
+            this.cachePutUser(user);
+            return user;
+          }
+          return null;
+        } catch (err) {
+          console.error("[auth] failed to resolve user by email from database:", err);
+          return this.usersByEmail.get(emailNorm) ?? null;
+        }
+      }
+      /** Resolve a password reset token from Postgres or cache across serverless instances. */
+      async resolvePasswordResetTokenByHash(tokenHash) {
+        try {
+          const row = await prisma.passwordResetToken.findUnique({ where: { tokenHash } });
+          if (row) {
+            const record = {
+              id: row.id,
+              userId: row.userId,
+              tokenHash: row.tokenHash,
+              isUsed: row.isUsed,
+              expiresAt: row.expiresAt,
+              createdAt: row.createdAt
+            };
+            this.resetTokensByHash.set(tokenHash, record);
+            return record;
+          }
+          return null;
+        } catch (err) {
+          console.error("[auth] failed to resolve password reset token from database:", err);
+          return this.resetTokensByHash.get(tokenHash) ?? null;
+        }
+      }
       /** Resolve a user from cache, falling back to Postgres when needed. */
-      async resolveUserById(userId) {
-        const cached = this.usersById.get(userId);
-        if (cached) return cached;
+      async resolveUserById(userId, options) {
+        if (!options?.forceRefresh) {
+          const cached = this.usersById.get(userId);
+          if (cached) return cached;
+        }
         try {
           const row = await prisma.user.findUnique({ where: { id: userId } });
           if (!row) return null;
@@ -7505,7 +7689,7 @@ var init_auth_service = __esm({
           return user;
         } catch (err) {
           console.error("[auth] failed to resolve user by ID from database:", err);
-          return null;
+          return this.usersById.get(userId) ?? null;
         }
       }
       /** Public cache+DB user lookup for services that must not miss cold serverless instances. */
@@ -7612,7 +7796,8 @@ var init_auth_service = __esm({
        * and dispatches it via Resend when email is configured.
        */
       async requestPasswordReset(email) {
-        const user = this.usersByEmail.get(email.trim().toLowerCase());
+        await this.readyPromise;
+        const user = await this.resolveUserByEmail(email, { forceRefresh: true });
         if (!user) {
           return {};
         }
@@ -7653,15 +7838,16 @@ var init_auth_service = __esm({
        * Completes password reset using single-use token.
        */
       async resetPassword(token, newPassword) {
+        await this.readyPromise;
         if (newPassword.length < 8) {
           throw new Error("New password must be at least 8 characters long.");
         }
         const tokenHash = SecurityService.hashToken(token);
-        const resetRecord = this.resetTokensByHash.get(tokenHash);
+        const resetRecord = await this.resolvePasswordResetTokenByHash(tokenHash);
         if (!resetRecord || resetRecord.isUsed || resetRecord.expiresAt < /* @__PURE__ */ new Date()) {
           throw new Error("Password reset token is invalid or has expired.");
         }
-        const user = this.usersById.get(resetRecord.userId);
+        const user = await this.resolveUserById(resetRecord.userId, { forceRefresh: true });
         if (!user) {
           throw new Error("User not found.");
         }
@@ -7685,10 +7871,11 @@ var init_auth_service = __esm({
        * Authenticated password change.
        */
       async changePassword(userId, currentPassword, newPassword) {
+        await this.readyPromise;
         if (newPassword.length < 8) {
           throw new Error("New password must be at least 8 characters long.");
         }
-        const user = this.usersById.get(userId);
+        const user = await this.resolveUserById(userId, { forceRefresh: true });
         if (!user) {
           throw new Error("User not found.");
         }
@@ -7710,7 +7897,8 @@ var init_auth_service = __esm({
        * Initiates TOTP MFA enrollment: returns secret and otpauth URI.
        */
       async startMfaEnrollment(userId) {
-        const user = this.usersById.get(userId);
+        await this.readyPromise;
+        const user = await this.resolveUserById(userId, { forceRefresh: true });
         if (!user) throw new Error("User not found");
         const secret = SecurityService.generateTotpSecret();
         const otpauthUri = SecurityService.generateTotpUri(user.email, secret);
@@ -7720,7 +7908,8 @@ var init_auth_service = __esm({
        * Confirms TOTP MFA enrollment by validating initial 6-digit code.
        */
       async confirmMfaEnrollment(userId, secret, code) {
-        const user = this.usersById.get(userId);
+        await this.readyPromise;
+        const user = await this.resolveUserById(userId, { forceRefresh: true });
         if (!user) throw new Error("User not found");
         const isValid = SecurityService.verifyTotpCode(secret, code);
         if (!isValid) {
