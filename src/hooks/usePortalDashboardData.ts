@@ -207,8 +207,9 @@ export function usePortalDashboardData({
   useEffect(() => {
     if (!token || !hasPendingReview) return;
     const id = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
       void fetchAll({ soft: true });
-    }, 30_000);
+    }, 60_000);
     return () => window.clearInterval(id);
   }, [token, hasPendingReview, fetchAll]);
 
